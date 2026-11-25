@@ -1,0 +1,1078 @@
+
+import time
+import pyautogui
+import logging
+
+from pathlib import Path
+from collections import defaultdict
+from pywinauto import Desktop
+
+
+from ler_planilhas import (
+    buscar_dados_pedidos_pendentes,
+    marcar_pedidos_faturados
+)
+
+
+# ============================================================
+# CONFIGURACOES
+# ============================================================
+
+TITULO_PROBUS = "Probus"
+TITULO_EMISSAO = ".*Emissão em Lote.*"
+TITULO_PARAMETROS = ".*Parâmetros para o Faturamento.*"
+TITULO_INFORMACAO = ".*Informação.*"
+TITULO_CONSULTA_NFE = ".*Consulta Processamento de NF-e.*"
+TITULO_SALVAR_PDF = ".*Salvar Saída de Impressão como.*"
+
+RESOLUCAO_ESPERADA = (1600, 900)
+
+TEMPO_ESPERA_CONCLUSAO = 180
+TEMPO_ESPERA_CONSULTA = 30
+TEMPO_ESPERA_SALVAR_PDF = 60
+
+PASTA = Path(__file__).resolve().parent
+PASTA.mkdir(parents=True, exist_ok=True)
+
+# Pasta onde os PDFs serão salvos
+PASTA_PDFS = Path(
+    r"C:\Users\User\Desktop\Docs_Faturamento"
+)
+
+PASTA_PDFS.mkdir(parents=True, exist_ok=True)
+
+ARQUIVO_LOG = PASTA / "faturamento.log"
+
+pyautogui.FAILSAFE = True
+
+
+# ============================================================
+# COORDENADAS - RESOLUCAO 1600x900
+# ============================================================
+
+# Janela principal Probus
+COORD_FATURAMENTO_CARGA = (410, 148)
+
+# Janela Emissão em Lote
+COORD_ID_PEDIDO = (500, 65)
+COORD_PESQUISAR = (1542, 275)
+COORD_GERAR_DOCTO = (1292, 843)
+
+# Janela Parâmetros para o Faturamento
+COORD_USAR_TRANSPORTADOR = (579, 256)
+COORD_TRANSPORTADOR = (620, 284)
+
+# Resp Pagto Frete
+COORD_RESP_FRETE_1 = (832, 439)
+COORD_RESP_FRETE_2 = (832, 530)
+
+# Botão OK
+COORD_OK = (1003, 749)
+
+
+# ============================================================
+# CONFIGURAR LOG
+# ============================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    datefmt="%d/%m/%Y %H:%M:%S",
+    handlers=[
+        logging.FileHandler(ARQUIVO_LOG, encoding="utf-8"),
+        logging.StreamHandler()
+    ],
+    force=True
+)
+
+log = logging.getLogger("Faturamento")
+
+
+# ============================================================
+# DIAGNOSTICO DA RESOLUCAO
+# ============================================================
+
+def diagnosticar_resolucao():
+
+    largura, altura = pyautogui.size()
+
+    log.info(
+        f"Resolução detectada: {largura}x{altura}"
+    )
+
+    if (largura, altura) != RESOLUCAO_ESPERADA:
+
+        raise Exception(
+            f"Resolução incorreta: {largura}x{altura}. "
+            "Configure a tela para 1600x900 antes de executar."
+        )
+
+    log.info("Resolução 1600x900 confirmada.")
+
+
+# ============================================================
+# LOCALIZAR BOTÃO PELO TEXTO
+# ============================================================
+
+def localizar_botao(janela, nome_botao):
+
+    nome_procurado = nome_botao.casefold()
+
+    for controle in janela.descendants():
+
+        try:
+
+            texto = controle.window_text().strip()
+            texto = texto.replace("&", "").strip().casefold()
+
+            if (
+                texto == nome_procurado
+                and controle.is_visible()
+                and controle.is_enabled()
+            ):
+                return controle
+
+        except Exception:
+            continue
+
+    return None
+
+
+# ============================================================
+# POSICIONAR MOUSE E CLICAR EM UM BOTÃO
+# ============================================================
+
+def posicionar_e_clicar(janela, nome_botao):
+
+    log.info(f"Localizando botão: {nome_botao}")
+
+    janela.set_focus()
+
+    time.sleep(1)
+
+    botao = localizar_botao(janela, nome_botao)
+
+    if botao is None:
+
+        raise Exception(
+            f"Botão '{nome_botao}' não encontrado ou desabilitado."
+        )
+
+    retangulo = botao.rectangle()
+
+    centro_x = (retangulo.left + retangulo.right) // 2
+    centro_y = (retangulo.top + retangulo.bottom) // 2
+
+    log.info(
+        f"Botão {nome_botao} localizado: "
+        f"X={centro_x}, Y={centro_y}"
+    )
+
+    pyautogui.moveTo(
+        centro_x,
+        centro_y,
+        duration=0.5
+    )
+
+    time.sleep(0.5)
+
+    botao.click_input()
+
+    log.info(f"Clique em {nome_botao} executado.")
+
+    return True
+
+
+# ============================================================
+# LOCALIZAR JANELA DE SALVAMENTO DO PDF
+# ============================================================
+
+def localizar_janela_salvar_pdf():
+
+    desktop = Desktop(backend="win32")
+
+    for janela in desktop.windows(visible_only=True):
+
+        try:
+
+            titulo = janela.window_text().strip().casefold()
+
+            if (
+                "salvar saída de impressão como" in titulo
+                or "salvar saida de impressao como" in titulo
+            ):
+                return janela
+
+        except Exception:
+            continue
+
+    return None
+
+
+# ============================================================
+# SALVAR PDF AUTOMATICAMENTE
+# ============================================================
+
+def salvar_pdf_automaticamente(pedidos):
+
+    log.info(
+        "Aguardando janela de salvamento do PDF..."
+    )
+
+    inicio = time.monotonic()
+    janela_salvar = None
+
+    while time.monotonic() - inicio < TEMPO_ESPERA_SALVAR_PDF:
+
+        janela_salvar = localizar_janela_salvar_pdf()
+
+        if janela_salvar is not None:
+            break
+
+        time.sleep(0.5)
+
+    if janela_salvar is None:
+
+        raise TimeoutError(
+            "A janela 'Salvar Saída de Impressão como' "
+            "não apareceu. O PDF não foi salvo."
+        )
+
+    log.info(
+        "Janela de salvamento do PDF localizada."
+    )
+
+    # Montar nome usando os pedidos processados
+
+    numeros_pedidos = [
+        str(pedido["pedido"]).strip()
+        for pedido in pedidos
+    ]
+
+    if len(numeros_pedidos) == 1:
+
+        nome_arquivo = (
+            f"DANFE_PEDIDO_{numeros_pedidos[0]}.pdf"
+        )
+
+    else:
+
+        pedidos_nome = "_".join(numeros_pedidos)
+
+        nome_arquivo = (
+            f"DANFE_PEDIDO_{pedidos_nome}.pdf"
+        )
+
+    caminho_completo = PASTA_PDFS / nome_arquivo
+
+    log.info(
+        f"Nome do PDF: {nome_arquivo}"
+    )
+
+    log.info(
+        f"Destino do PDF: {caminho_completo}"
+    )
+
+    # Garantir foco na janela
+
+    janela_salvar.set_focus()
+
+    time.sleep(1)
+
+    # Preencher o campo Nome e salvar
+
+    pyautogui.hotkey("ctrl", "a")
+
+    pyautogui.write(
+        str(caminho_completo),
+        interval=0.01
+    )
+
+    time.sleep(0.5)
+
+    log.info(
+        "Confirmando salvamento do PDF..."
+    )
+
+    pyautogui.press("enter")
+
+    # Aguardar fechamento da janela
+
+    inicio = time.monotonic()
+
+    while time.monotonic() - inicio < 30:
+
+        janela_atual = localizar_janela_salvar_pdf()
+
+        if janela_atual is None:
+
+            log.info(
+                "Janela de salvamento fechada."
+            )
+
+            time.sleep(1)
+
+            if caminho_completo.exists():
+
+                log.info(
+                    f"PDF salvo com sucesso: {caminho_completo}"
+                )
+
+            else:
+
+                log.warning(
+                    "A janela fechou, mas o arquivo ainda não "
+                    "foi localizado no destino."
+                )
+
+            return True
+
+        time.sleep(0.5)
+
+    raise TimeoutError(
+        "A janela de salvamento do PDF não fechou "
+        "após confirmar o nome do arquivo."
+    )
+
+
+# ============================================================
+# PREENCHER TRANSPORTADORA
+# ============================================================
+
+def preencher_transportadora(codigo, parametros):
+
+    codigo = str(codigo).strip()
+
+    if not codigo.isdigit():
+
+        raise ValueError(
+            f"Código de transportadora inválido: {codigo}"
+        )
+
+    log.info(
+        f"Iniciando preenchimento da transportadora: {codigo}"
+    )
+
+    parametros.set_focus()
+
+    time.sleep(1)
+
+    # DESMARCAR USAR TRANSPORTADOR DO PEDIDO
+
+    log.info(
+        "Desmarcando Usar Transportador do Pedido..."
+    )
+
+    pyautogui.click(
+        x=COORD_USAR_TRANSPORTADOR[0],
+        y=COORD_USAR_TRANSPORTADOR[1]
+    )
+
+    time.sleep(0.5)
+
+    # PREENCHER TRANSPORTADOR
+
+    log.info(
+        f"Preenchendo Transportador: {codigo}"
+    )
+
+    pyautogui.click(
+        x=COORD_TRANSPORTADOR[0],
+        y=COORD_TRANSPORTADOR[1]
+    )
+
+    pyautogui.hotkey("ctrl", "a")
+
+    pyautogui.write(
+        codigo,
+        interval=0.05
+    )
+
+    time.sleep(1)
+
+    # PRIMEIRO RESP PAGTO FRETE
+
+    log.info(
+        "Selecionando primeira opção do primeiro Resp Pagto Frete..."
+    )
+
+    pyautogui.click(
+        x=COORD_RESP_FRETE_1[0],
+        y=COORD_RESP_FRETE_1[1]
+    )
+
+    time.sleep(0.5)
+
+    pyautogui.press("home")
+    pyautogui.press("enter")
+
+    time.sleep(0.5)
+
+    # SEGUNDO RESP PAGTO FRETE
+
+    log.info(
+        "Selecionando primeira opção do segundo Resp Pagto Frete..."
+    )
+
+    pyautogui.click(
+        x=COORD_RESP_FRETE_2[0],
+        y=COORD_RESP_FRETE_2[1]
+    )
+
+    time.sleep(0.5)
+
+    pyautogui.press("home")
+    pyautogui.press("enter")
+
+    time.sleep(1)
+
+    log.info(
+        "Transportadora e Resp Pagto Frete preenchidos."
+    )
+
+    # CLICAR EM OK DOS PARAMETROS
+
+    posicionar_e_clicar(
+        parametros,
+        "OK"
+    )
+
+    log.info(
+        "Parâmetros enviados ao Probus."
+    )
+
+
+# ============================================================
+# AGUARDAR CONCLUSAO DO PROBUS E CLICAR EM OK
+# ============================================================
+
+def aguardar_conclusao_probus(
+    timeout=TEMPO_ESPERA_CONCLUSAO
+):
+
+    log.info(
+        "Aguardando confirmação final do faturamento..."
+    )
+
+    desktop = Desktop(backend="win32")
+
+    inicio = time.monotonic()
+
+    while time.monotonic() - inicio < timeout:
+
+        janelas = desktop.windows(
+            title_re=TITULO_INFORMACAO,
+            visible_only=True
+        )
+
+        for janela_info in janelas:
+
+            try:
+
+                textos = []
+
+                for controle in janela_info.descendants():
+
+                    try:
+
+                        texto = controle.window_text().strip()
+
+                        if texto:
+                            textos.append(texto)
+
+                    except Exception:
+                        continue
+
+                mensagem = " ".join(textos).casefold()
+
+                if "faturamento concluído!" not in mensagem:
+                    continue
+
+                log.info(
+                    "Mensagem de faturamento concluído localizada."
+                )
+
+                janela_info.set_focus()
+
+                time.sleep(0.5)
+
+                botao_ok = localizar_botao(
+                    janela_info,
+                    "OK"
+                )
+
+                if botao_ok is None:
+
+                    raise Exception(
+                        "Botão OK da confirmação final não encontrado."
+                    )
+
+                botao_ok.click_input()
+
+                log.info(
+                    "OK da confirmação final clicado."
+                )
+
+                time.sleep(1)
+
+                return True
+
+            except Exception:
+
+                log.exception(
+                    "Erro ao processar janela de confirmação."
+                )
+
+                raise
+
+        time.sleep(1)
+
+    raise TimeoutError(
+        "O Probus não apresentou a mensagem "
+        "'Faturamento concluído!' dentro de "
+        f"{timeout} segundos."
+    )
+
+
+# ============================================================
+# FECHAR CONSULTA PROCESSAMENTO DE NF-e
+# ============================================================
+
+
+# ============================================================
+# FECHAR CONSULTA PROCESSAMENTO DE NF-e
+# ============================================================
+
+def fechar_consulta_nfe(
+    timeout=TEMPO_ESPERA_CONSULTA
+):
+
+    log.info(
+        "Aguardando janela Consulta Processamento de NF-e..."
+    )
+
+    desktop = Desktop(backend="win32")
+
+    consulta = desktop.window(
+        title_re=TITULO_CONSULTA_NFE
+    )
+
+    try:
+
+        consulta.wait(
+            "exists visible",
+            timeout=timeout
+        )
+
+        consulta.set_focus()
+
+        time.sleep(1)
+
+        log.info(
+            "Janela Consulta Processamento de NF-e localizada."
+        )
+
+        # CLICAR DIRETAMENTE NO BOTÃO FECHAR
+        # Coordenadas da resolução 1600x900
+
+        log.info(
+            "Clicando automaticamente em Fechar..."
+        )
+
+        pyautogui.click(
+            x=1542,
+            y=842
+        )
+
+        # AGUARDAR A JANELA FECHAR
+
+        inicio = time.monotonic()
+
+        while time.monotonic() - inicio < 10:
+
+            if not consulta.is_visible():
+
+                log.info(
+                    "Consulta Processamento de NF-e fechada com sucesso."
+                )
+
+                return True
+
+            time.sleep(0.5)
+
+        raise TimeoutError(
+            "O botão Fechar foi acionado, mas a janela "
+            "Consulta Processamento de NF-e continua aberta."
+        )
+
+    except Exception as erro:
+
+        raise Exception(
+            f"Não foi possível fechar a consulta de NF-e: {erro}"
+        )
+
+
+# ============================================================
+# AGRUPAR PEDIDOS POR TRANSPORTADORA
+# ============================================================
+
+def agrupar_pedidos_por_transportadora(pedidos):
+
+    grupos = defaultdict(list)
+
+    for pedido in pedidos:
+
+        codigo = str(
+            pedido["codigo_transportadora"]
+        ).strip()
+
+        if not codigo.isdigit():
+
+            log.error(
+                f"Pedido {pedido['pedido']} possui código inválido."
+            )
+
+            continue
+
+        grupos[codigo].append(pedido)
+
+    return grupos
+
+
+# ============================================================
+# PESQUISAR PEDIDOS
+# ============================================================
+
+def pesquisar_pedidos(janela, pedidos):
+
+    ids = [
+        str(pedido["pedido"]).strip()
+        for pedido in pedidos
+    ]
+
+    texto_pedidos = ",".join(ids)
+
+    log.info(
+        f"IDs enviados ao Probus: {texto_pedidos}"
+    )
+
+    janela.set_focus()
+
+    time.sleep(0.5)
+
+    pyautogui.click(
+        x=COORD_ID_PEDIDO[0],
+        y=COORD_ID_PEDIDO[1]
+    )
+
+    time.sleep(0.5)
+
+    pyautogui.hotkey("ctrl", "a")
+
+    pyautogui.write(
+        texto_pedidos,
+        interval=0.02
+    )
+
+    time.sleep(1)
+
+    log.info("Executando pesquisa...")
+
+    pyautogui.click(
+        x=COORD_PESQUISAR[0],
+        y=COORD_PESQUISAR[1]
+    )
+
+    time.sleep(3)
+
+    log.info("Pesquisa executada.")
+
+
+# ============================================================
+# GERAR DOCUMENTOS
+# ============================================================
+
+def clicar_gerar_documentos(janela):
+
+    log.info(
+        "Localizando botão Gerar Docto(s)..."
+    )
+
+    janela.set_focus()
+
+    time.sleep(1)
+
+    botao = None
+
+    for controle in janela.descendants():
+
+        try:
+
+            texto = (
+                controle.window_text()
+                .strip()
+                .casefold()
+            )
+
+            if (
+                "gerar docto" in texto
+                and controle.is_visible()
+                and controle.is_enabled()
+            ):
+
+                botao = controle
+                break
+
+        except Exception:
+            continue
+
+    if botao:
+
+        retangulo = botao.rectangle()
+
+        centro_x = (
+            retangulo.left + retangulo.right
+        ) // 2
+
+        centro_y = (
+            retangulo.top + retangulo.bottom
+        ) // 2
+
+        pyautogui.moveTo(
+            centro_x,
+            centro_y,
+            duration=0.5
+        )
+
+        time.sleep(0.5)
+
+        botao.click_input()
+
+        log.info(
+            "Gerar Docto(s) acionado pelo Pywinauto."
+        )
+
+    else:
+
+        log.warning(
+            "Botão não encontrado pelo texto. "
+            "Utilizando coordenadas."
+        )
+
+        janela.set_focus()
+
+        pyautogui.click(
+            x=COORD_GERAR_DOCTO[0],
+            y=COORD_GERAR_DOCTO[1]
+        )
+
+    # AGUARDAR JANELA DE PARAMETROS
+
+    log.info(
+        "Aguardando janela de parâmetros..."
+    )
+
+    desktop = Desktop(backend="win32")
+
+    parametros = desktop.window(
+        title_re=TITULO_PARAMETROS
+    )
+
+    try:
+
+        parametros.wait(
+            "exists visible",
+            timeout=10
+        )
+
+        parametros.set_focus()
+
+        time.sleep(1)
+
+        log.info(
+            "Janela de parâmetros localizada."
+        )
+
+        return parametros
+
+    except Exception:
+
+        raise Exception(
+            "O Probus não abriu a janela "
+            "Parâmetros para o Faturamento."
+        )
+
+
+# ============================================================
+# PROCESSAR TRANSPORTADORA
+# ============================================================
+
+def processar_transportadora(janela, codigo, pedidos):
+
+    transportadora = pedidos[0]["transportadora"]
+
+    log.info("=" * 60)
+
+    log.info(
+        f"TRANSPORTADORA: {transportadora}"
+    )
+
+    log.info(
+        f"CÓDIGO: {codigo}"
+    )
+
+    log.info(
+        f"TOTAL DE PEDIDOS: {len(pedidos)}"
+    )
+
+    for pedido in pedidos:
+
+        log.info(
+            f"Pedido: {pedido['pedido']} | "
+            f"Linha: {pedido['linha']}"
+        )
+
+    # PESQUISAR PEDIDOS
+
+    pesquisar_pedidos(
+        janela,
+        pedidos
+    )
+
+    # GERAR DOCUMENTOS
+
+    parametros = clicar_gerar_documentos(
+        janela
+    )
+
+    # PREENCHER TRANSPORTADORA
+
+    preencher_transportadora(
+        codigo,
+        parametros
+    )
+
+    # AGUARDAR CONCLUSAO REAL DO PROBUS
+
+    aguardar_conclusao_probus()
+
+    # SALVAR PDF AUTOMATICAMENTE
+
+    salvar_pdf_automaticamente(
+        pedidos
+    )
+
+    # FECHAR CONSULTA DE NF-e
+
+    fechar_consulta_nfe()
+
+    # ATUALIZAR PLANILHA
+
+    log.info(
+        "Probus confirmou o faturamento, PDF salvo "
+        "e consulta fechada."
+    )
+
+    log.info(
+        "Iniciando atualização automática da planilha..."
+    )
+
+    marcar_pedidos_faturados(
+        pedidos
+    )
+
+    log.info(
+        f"Planilha atualizada: {len(pedidos)} "
+        "pedidos marcados como Faturado."
+    )
+
+    log.info(
+        f"Transportadora {transportadora} finalizada."
+    )
+
+    return True
+
+
+# ============================================================
+# INICIAR AUTOMACAO
+# ============================================================
+
+def iniciar_automacao():
+
+    log.info("=" * 60)
+
+    log.info(
+        "INICIANDO AUTOMACAO DO FATURAMENTO"
+    )
+
+    desktop = Desktop(backend="win32")
+
+    try:
+
+        # DIAGNOSTICO DA RESOLUCAO
+
+        diagnosticar_resolucao()
+
+        # LOCALIZAR PROBUS
+
+        log.info("Procurando Probus...")
+
+        probus = desktop.window(
+            title=TITULO_PROBUS,
+            class_name="TFMenuP"
+        )
+
+        if not probus.exists():
+
+            raise Exception(
+                "Probus não encontrado!"
+            )
+
+        probus.maximize()
+
+        probus.set_focus()
+
+        time.sleep(2)
+
+        # ABRIR FATURAMENTO P/ CARGA
+
+        log.info(
+            "Abrindo Faturamento p/ Carga..."
+        )
+
+        pyautogui.doubleClick(
+            x=COORD_FATURAMENTO_CARGA[0],
+            y=COORD_FATURAMENTO_CARGA[1],
+            interval=0.15
+        )
+
+        time.sleep(3)
+
+        # LOCALIZAR EMISSÃO EM LOTE
+
+        janela = desktop.window(
+            title_re=TITULO_EMISSAO
+        )
+
+        if not janela.exists():
+
+            raise Exception(
+                "Janela de Emissão em Lote não encontrada."
+            )
+
+        janela.maximize()
+
+        janela.set_focus()
+
+        time.sleep(2)
+
+        log.info(
+            "Janela de Emissão em Lote localizada."
+        )
+
+        # LER PLANILHA
+
+        log.info(
+            "Consultando pedidos pendentes..."
+        )
+
+        pedidos = buscar_dados_pedidos_pendentes()
+
+        if not pedidos:
+
+            log.info(
+                "Não existem pedidos pendentes válidos. Encerrando."
+            )
+
+            return
+
+        log.info(
+            f"Total de pedidos pendentes: {len(pedidos)}"
+        )
+
+        # AGRUPAR POR TRANSPORTADORA
+
+        grupos = agrupar_pedidos_por_transportadora(
+            pedidos
+        )
+
+        if not grupos:
+
+            raise Exception(
+                "Nenhum pedido possui transportadora válida."
+            )
+
+        # SELECIONAR PRIMEIRA TRANSPORTADORA
+        # NA ORDEM DA PLANILHA
+
+        codigo, pedidos_selecionados = next(
+            iter(grupos.items())
+        )
+
+        transportadora = (
+            pedidos_selecionados[0]["transportadora"]
+        )
+
+        log.info("=" * 60)
+
+        log.info(
+            f"Transportadora selecionada: {transportadora}"
+        )
+
+        log.info(
+            f"Código: {codigo}"
+        )
+
+        log.info(
+            f"Pedidos selecionados: {len(pedidos_selecionados)}"
+        )
+
+        log.info(
+            f"Outras transportadoras aguardando: {len(grupos) - 1}"
+        )
+
+        # PROCESSAR PRIMEIRA TRANSPORTADORA
+
+        resultado = processar_transportadora(
+            janela,
+            codigo,
+            pedidos_selecionados
+        )
+
+        if not resultado:
+
+            log.warning(
+                "Execução interrompida."
+            )
+
+            return
+
+        log.info("=" * 60)
+
+        log.info(
+            f"EXECUÇÃO CONCLUÍDA: {transportadora}"
+        )
+
+        log.info(
+            "As demais transportadoras permanecem pendentes."
+        )
+
+    except Exception as erro:
+
+        log.exception(
+            f"ERRO NA AUTOMACAO: {erro}"
+        )
+
+    finally:
+
+        log.info("FIM DA EXECUCAO")
+        log.info("=" * 60)
+
+
+# ============================================================
+# EXECUCAO
+# ============================================================
+
+if __name__ == "__main__":
+
+    iniciar_automacao()
