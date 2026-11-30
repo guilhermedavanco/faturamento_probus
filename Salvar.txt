@@ -1,0 +1,861 @@
+
+# -*- coding: utf-8 -*-
+"""
+Tratamento da janela "Seleção de Adiantamento" do Probus.
+
+REGRAS DE SEGURANÇA
+1. A data do adiantamento deve ser igual à data de emissão da nota
+   ou estar até 10 dias antes dela (inclusive).
+2. "Val. Receb." deve ser exatamente igual a "Valor do Documento".
+3. Nunca somar adiantamentos.
+4. Se não houver correspondência segura, clicar em "Fechar".
+5. Se a janela não aparecer, não interfere no faturamento.
+6. Havendo mais de um elegível, utilizar o de data mais recente.
+7. Se a leitura OCR falhar ou for incompleta, não utilizar
+   nenhum adiantamento.
+
+Integração:
+    tratar_tela_adiantamento()
+
+Preferencialmente, informe a data efetiva de emissão:
+    tratar_tela_adiantamento(data_emissao="27/11/2026")
+
+Se data_emissao for omitida, será utilizada a data atual do Windows.
+"""
+
+import logging
+import re
+import time
+
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+import pyautogui
+from pywinauto import Desktop
+
+try:
+    import pytesseract
+    from PIL import Image, ImageEnhance, ImageOps
+
+except ImportError:
+    pytesseract = None
+    Image = None
+    ImageEnhance = None
+    ImageOps = None
+
+
+# ============================================================
+# CONFIGURAÇÃO DO TESSERACT OCR
+# ============================================================
+
+CAMINHO_TESSERACT = Path(
+    r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+)
+
+if pytesseract is None:
+    raise ImportError(
+        "pytesseract não está instalado. "
+        "Execute: pip install pytesseract"
+    )
+
+if Image is None:
+    raise ImportError(
+        "Pillow não está instalado. "
+        "Execute: pip install pillow"
+    )
+
+if not CAMINHO_TESSERACT.exists():
+    raise FileNotFoundError(
+        f"Tesseract não encontrado: {CAMINHO_TESSERACT}"
+    )
+
+pytesseract.pytesseract.tesseract_cmd = str(
+    CAMINHO_TESSERACT
+)
+
+
+# ============================================================
+# CONFIGURAÇÕES DA JANELA ORIGINAL DO PROBUS
+# ============================================================
+
+TITULO_ADIANTAMENTO = r".*Seleção de Adiantamento.*"
+
+# Dimensões da janela original: 753 x 449.
+TAMANHO_REFERENCIA = (753, 449)
+
+# Campo "Valor do Documento".
+REGIAO_VALOR_DOCUMENTO = (328, 64, 487, 91)
+
+# Colunas da grade.
+X_DATA = (8, 89)
+
+# Região da coluna "Val. Receb."
+X_VALOR_RECEBIDO = (128, 267)
+
+# Primeira linha de dados e espaçamento vertical.
+Y_INICIO_LINHAS = 164
+ALTURA_LINHA = 18
+Y_FIM_GRADE = 350
+
+# Centros aproximados dos botões.
+PONTO_UTILIZAR = (90, 434)
+PONTO_FECHAR = (696, 434)
+
+TEMPO_ESPERA_JANELA = 8
+DIAS_MAXIMOS = 10
+
+log = logging.getLogger("Faturamento")
+
+
+# ============================================================
+# ESCALA E COORDENADAS DA JANELA
+# ============================================================
+
+def _escala_janela(janela):
+
+    ret = janela.rectangle()
+
+    largura = ret.right - ret.left
+    altura = ret.bottom - ret.top
+
+    if largura <= 0 or altura <= 0:
+        raise RuntimeError(
+            "Dimensões inválidas na janela de adiantamento."
+        )
+
+    sx = largura / TAMANHO_REFERENCIA[0]
+    sy = altura / TAMANHO_REFERENCIA[1]
+
+    return ret, sx, sy
+
+
+def _coordenada_tela(janela, ponto):
+
+    ret, sx, sy = _escala_janela(janela)
+
+    x = ret.left + round(ponto[0] * sx)
+    y = ret.top + round(ponto[1] * sy)
+
+    return x, y
+
+
+def _clicar_ponto_janela(janela, ponto, descricao):
+
+    x, y = _coordenada_tela(janela, ponto)
+
+    log.info(
+        "Clicando em %s: coordenada de tela (%s, %s).",
+        descricao,
+        x,
+        y
+    )
+
+    janela.set_focus()
+
+    time.sleep(0.3)
+
+    pyautogui.click(x, y)
+
+
+# ============================================================
+# CAPTURA DE REGIÕES DA JANELA
+# ============================================================
+
+def _capturar_regiao(janela, caixa):
+
+    if Image is None:
+        raise RuntimeError(
+            "Pillow não está instalado."
+        )
+
+    ret, sx, sy = _escala_janela(janela)
+
+    x1, y1, x2, y2 = caixa
+
+    left = ret.left + round(x1 * sx)
+    top = ret.top + round(y1 * sy)
+
+    width = max(1, round((x2 - x1) * sx))
+    height = max(1, round((y2 - y1) * sy))
+
+    return pyautogui.screenshot(
+        region=(left, top, width, height)
+    )
+
+
+# ============================================================
+# OCR - PREPARAÇÃO DA IMAGEM
+# ============================================================
+
+def _preparar_imagem_ocr(imagem):
+
+    imagem = ImageOps.grayscale(imagem)
+
+    imagem = ImageOps.autocontrast(imagem)
+
+    imagem = ImageEnhance.Contrast(
+        imagem
+    ).enhance(2.0)
+
+    imagem = imagem.resize(
+        (imagem.width * 4, imagem.height * 4)
+    )
+
+    return imagem
+
+
+# ============================================================
+# OCR - LEITURA DE TEXTO
+# ============================================================
+
+def _ocr(imagem, whitelist):
+
+    if pytesseract is None:
+        raise RuntimeError(
+            "pytesseract não está instalado."
+        )
+
+    if Image is None:
+        raise RuntimeError(
+            "Pillow não está instalado."
+        )
+
+    comando = getattr(
+        pytesseract.pytesseract,
+        "tesseract_cmd",
+        ""
+    )
+
+    if not comando or not Path(comando).exists():
+        raise RuntimeError(
+            "Tesseract OCR não encontrado. Caminho esperado: "
+            r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+        )
+
+    preparada = _preparar_imagem_ocr(imagem)
+
+    configuracao = (
+        "--oem 3 --psm 7 "
+        f"-c tessedit_char_whitelist={whitelist}"
+    )
+
+    # Primeira tentativa.
+    texto = pytesseract.image_to_string(
+        preparada,
+        lang="por",
+        config=configuracao
+    ).strip()
+
+    # Segunda tentativa com imagem binarizada.
+    if not texto:
+
+        binaria = preparada.point(
+            lambda pixel: 255 if pixel > 160 else 0
+        )
+
+        texto = pytesseract.image_to_string(
+            binaria,
+            lang="por",
+            config=configuracao
+        ).strip()
+
+    log.debug(
+        "OCR | idioma=por | texto=%r",
+        texto
+    )
+
+    return texto
+
+
+# ============================================================
+# CONVERSÃO DE DATA
+# ============================================================
+
+def _converter_data(texto):
+
+    if not texto:
+        return None
+
+    texto = texto.strip().replace(" ", "")
+
+    texto = texto.replace("O", "0").replace("o", "0")
+
+    encontrados = re.findall(
+        r"(\d{1,2})[./-](\d{1,2})[./-](\d{4})",
+        texto
+    )
+
+    if not encontrados:
+        return None
+
+    dia, mes, ano = encontrados[0]
+
+    try:
+
+        return datetime.strptime(
+            f"{int(dia):02d}/{int(mes):02d}/{ano}",
+            "%d/%m/%Y"
+        ).date()
+
+    except ValueError:
+
+        return None
+
+
+def _normalizar_data_emissao(valor):
+
+    if valor is None:
+        return date.today()
+
+    if isinstance(valor, datetime):
+        return valor.date()
+
+    if isinstance(valor, date):
+        return valor
+
+    if isinstance(valor, str):
+
+        data_convertida = _converter_data(valor)
+
+        if data_convertida is not None:
+            return data_convertida
+
+    raise ValueError(
+        "Data de emissão inválida. Informe date, datetime "
+        "ou texto no formato DD/MM/AAAA."
+    )
+
+
+# ============================================================
+# CONVERSÃO DE VALOR MONETÁRIO
+# ============================================================
+
+def _converter_valor(texto):
+
+    if not texto:
+        return None
+
+    texto = texto.strip().replace(" ", "")
+    texto = texto.replace("R$", "")
+
+    encontrados = re.findall(
+        r"\d[\d.,]*",
+        texto
+    )
+
+    if not encontrados:
+        return None
+
+    numero = encontrados[0]
+
+    # Formato brasileiro:
+    # 1.234,56 -> 1234.56
+    # 464,40   -> 464.40
+    # 1234     -> 1234.00
+
+    if "," in numero:
+
+        numero = (
+            numero
+            .replace(".", "")
+            .replace(",", ".")
+        )
+
+    elif re.fullmatch(
+        r"\d{1,3}(?:\.\d{3})+",
+        numero
+    ):
+
+        numero = numero.replace(".", "")
+
+    try:
+
+        return Decimal(numero).quantize(
+            Decimal("0.01")
+        )
+
+    except (InvalidOperation, ValueError):
+
+        return None
+
+
+# ============================================================
+# LER VALOR DO DOCUMENTO
+# ============================================================
+
+def _ler_valor_documento(janela):
+
+    imagem = _capturar_regiao(
+        janela,
+        REGIAO_VALOR_DOCUMENTO
+    )
+
+    texto = _ocr(
+        imagem,
+        whitelist="0123456789.,"
+    )
+
+    valor = _converter_valor(texto)
+
+    if valor is None:
+        raise RuntimeError(
+            "Não foi possível ler o Valor do Documento. "
+            f"Texto reconhecido pelo OCR: {texto!r}"
+        )
+
+    log.info(
+        "Valor do Documento identificado: R$ %s | OCR: %s",
+        valor,
+        texto
+    )
+
+    return valor
+
+
+# ============================================================
+# LER DATA E VALOR RECEBIDO DE CADA LINHA DA GRADE
+# ============================================================
+
+def _ler_linhas_visiveis(janela):
+
+    linhas = []
+
+    y = float(Y_INICIO_LINHAS)
+
+    indice_visual = 0
+
+    while y + ALTURA_LINHA <= Y_FIM_GRADE:
+
+        indice_visual += 1
+
+        y1 = round(y)
+        y2 = round(y + ALTURA_LINHA)
+
+        imagem_data = _capturar_regiao(
+            janela,
+            (
+                X_DATA[0],
+                y1,
+                X_DATA[1],
+                y2
+            )
+        )
+
+        imagem_valor = _capturar_regiao(
+            janela,
+            (
+                X_VALOR_RECEBIDO[0],
+                y1,
+                X_VALOR_RECEBIDO[1],
+                y2
+            )
+        )
+
+        texto_data = _ocr(
+            imagem_data,
+            whitelist="0123456789/.-"
+        )
+
+        texto_valor = _ocr(
+            imagem_valor,
+            whitelist="0123456789.,"
+        )
+
+        data_recebimento = _converter_data(
+            texto_data
+        )
+
+        valor_recebido = _converter_valor(
+            texto_valor
+        )
+
+        # Se as duas regiões estiverem vazias,
+        # considera-se que a linha está vazia.
+        if not texto_data and not texto_valor:
+
+            y += ALTURA_LINHA
+            continue
+
+        # Se alguma região tiver texto, registra a linha.
+        # Mesmo que a conversão falhe, ela será identificada
+        # posteriormente como uma leitura incompleta.
+
+        linhas.append({
+
+            "indice_visual": indice_visual,
+
+            "data": data_recebimento,
+
+            "valor": valor_recebido,
+
+            "ocr_data": texto_data,
+
+            "ocr_valor": texto_valor,
+
+            "y_centro": (y1 + y2) / 2,
+
+        })
+
+        y += ALTURA_LINHA
+
+    log.info(
+        "Total de linhas com algum conteúdo OCR: %s",
+        len(linhas)
+    )
+
+    return linhas
+
+
+# ============================================================
+# FECHAR JANELA - BOTÃO FECHAR
+# ============================================================
+
+def _fechar_janela(janela):
+
+    _clicar_ponto_janela(
+        janela,
+        PONTO_FECHAR,
+        "Fechar"
+    )
+
+    time.sleep(1)
+
+    try:
+
+        if not janela.is_visible():
+
+            log.info(
+                "Janela de adiantamento fechada com sucesso."
+            )
+
+            return True
+
+    except Exception:
+
+        log.info(
+            "Janela de adiantamento deixou de existir/ficar visível."
+        )
+
+        return True
+
+    log.warning(
+        "O clique em Fechar foi enviado, "
+        "mas a janela ainda aparece visível."
+    )
+
+    return False
+
+
+# ============================================================
+# UTILIZAR ADIANTAMENTO - BOTÃO AZUL
+# ============================================================
+
+def _utilizar_linha(janela, linha):
+
+    janela.set_focus()
+
+    time.sleep(0.3)
+
+    # Primeiro seleciona a linha validada.
+
+    x, y = _coordenada_tela(
+        janela,
+        (55, linha["y_centro"])
+    )
+
+    log.info(
+        "Selecionando linha %s da grade em (%s, %s).",
+        linha["indice_visual"],
+        x,
+        y
+    )
+
+    pyautogui.click(x, y)
+
+    time.sleep(0.5)
+
+    # Depois clica no botão Utilizar Adiantamento.
+
+    _clicar_ponto_janela(
+        janela,
+        PONTO_UTILIZAR,
+        "Utilizar Adiantamento"
+    )
+
+    time.sleep(2)
+
+    log.info(
+        "Clique em Utilizar Adiantamento enviado "
+        "para a linha %s.",
+        linha["indice_visual"]
+    )
+
+    return True
+
+
+# ============================================================
+# FUNÇÃO PRINCIPAL - TRATAR TELA DE ADIANTAMENTO
+# ============================================================
+
+def tratar_tela_adiantamento(
+    timeout=TEMPO_ESPERA_JANELA,
+    data_emissao=None
+):
+    """
+    Localiza e trata a janela de seleção de adiantamento.
+
+    Args:
+        timeout:
+            Segundos aguardando a janela aparecer.
+
+        data_emissao:
+            Data de emissão da nota.
+            Aceita date, datetime ou texto DD/MM/AAAA.
+            Se omitida, utiliza date.today().
+
+    Returns:
+        True:
+            Clique em Utilizar Adiantamento enviado.
+
+        False:
+            Janela ausente, sem correspondência ou fechada
+            por segurança.
+    """
+
+    desktop = Desktop(backend="win32")
+
+    inicio = time.monotonic()
+
+    janela = None
+
+    log.info(
+        "Aguardando a janela Seleção de Adiantamento..."
+    )
+
+    # ========================================================
+    # LOCALIZAR A JANELA
+    # ========================================================
+
+    while time.monotonic() - inicio < timeout:
+
+        try:
+
+            encontradas = desktop.windows(
+                title_re=TITULO_ADIANTAMENTO,
+                visible_only=True
+            )
+
+        except Exception:
+
+            encontradas = []
+
+        if encontradas:
+
+            janela = encontradas[0]
+
+            break
+
+        time.sleep(0.5)
+
+    if janela is None:
+
+        log.info(
+            "Janela Seleção de Adiantamento não apareceu. "
+            "O faturamento continuará normalmente."
+        )
+
+        return False
+
+    log.info(
+        "Janela Seleção de Adiantamento localizada."
+    )
+
+    try:
+
+        janela.set_focus()
+
+        time.sleep(0.7)
+
+        # ====================================================
+        # DATA DE EMISSÃO DA NOTA
+        # ====================================================
+
+        data_base = _normalizar_data_emissao(
+            data_emissao
+        )
+
+        log.info(
+            "Data de emissão usada na comparação: %s",
+            data_base.strftime("%d/%m/%Y")
+        )
+
+        # ====================================================
+        # LER VALOR DO DOCUMENTO
+        # ====================================================
+
+        valor_documento = _ler_valor_documento(
+            janela
+        )
+
+        # ====================================================
+        # LER ADIANTAMENTOS
+        # ====================================================
+
+        linhas = _ler_linhas_visiveis(
+            janela
+        )
+
+        if not linhas:
+
+            log.warning(
+                "Nenhuma linha com conteúdo foi identificada. "
+                "Clicando em Fechar."
+            )
+
+            _fechar_janela(janela)
+
+            return False
+
+        # ====================================================
+        # VALIDAR SE TODAS AS LINHAS FORAM LIDAS
+        # ====================================================
+
+        for linha in linhas:
+
+            log.info(
+                "Linha %s | OCR data=%r | OCR valor=%r | "
+                "data=%s | valor=%s",
+                linha["indice_visual"],
+                linha["ocr_data"],
+                linha["ocr_valor"],
+                linha["data"],
+                linha["valor"]
+            )
+
+            if (
+                linha["data"] is None
+                or linha["valor"] is None
+            ):
+
+                log.error(
+                    "LEITURA OCR INCOMPLETA. "
+                    "Linha %s | data=%r | valor=%r. "
+                    "Nenhum adiantamento será utilizado.",
+                    linha["indice_visual"],
+                    linha["ocr_data"],
+                    linha["ocr_valor"]
+                )
+
+                _fechar_janela(janela)
+
+                return False
+
+        # ====================================================
+        # VALIDAR CADA LINHA
+        # ====================================================
+
+        elegiveis = []
+
+        for linha in linhas:
+
+            data_recebimento = linha["data"]
+
+            valor_recebido = linha["valor"]
+
+            # Diferença positiva:
+            # adiantamento anterior à emissão da nota.
+
+            dias = (
+                data_base - data_recebimento
+            ).days
+
+            # Aceita a própria data da nota (0 dias)
+            # até 10 dias antes.
+
+            data_valida = (
+                0 <= dias <= DIAS_MAXIMOS
+            )
+
+            # Comparação Decimal exata, incluindo centavos.
+
+            valor_exato = (
+                valor_recebido == valor_documento
+            )
+
+            log.info(
+                "Validação linha %s | diferença=%s dias | "
+                "data válida=%s | valor exato=%s",
+                linha["indice_visual"],
+                dias,
+                data_valida,
+                valor_exato
+            )
+
+            if data_valida and valor_exato:
+
+                elegiveis.append(linha)
+
+        # ====================================================
+        # NENHUM ADIANTAMENTO ELEGÍVEL
+        # ====================================================
+
+        if not elegiveis:
+
+            log.warning(
+                "Nenhum adiantamento atende simultaneamente "
+                "às condições de data e valor. "
+                "Clicando em Fechar."
+            )
+
+            _fechar_janela(janela)
+
+            return False
+
+        # ====================================================
+        # ESCOLHER O MAIS RECENTE
+        # ====================================================
+
+        escolhida = max(
+            elegiveis,
+            key=lambda item: item["data"]
+        )
+
+        log.info(
+            "Adiantamento elegível escolhido: "
+            "data=%s | valor=%s | linha=%s",
+            escolhida["data"],
+            escolhida["valor"],
+            escolhida["indice_visual"]
+        )
+
+        # ====================================================
+        # UTILIZAR ADIANTAMENTO
+        # ====================================================
+
+        return _utilizar_linha(
+            janela,
+            escolhida
+        )
+
+    except Exception:
+
+        log.exception(
+            "Falha ao validar a tela de adiantamento. "
+            "Por segurança, nenhum adiantamento será utilizado."
+        )
+
+        # Se houver falha na leitura ou validação,
+        # tenta fechar a janela em vez de utilizar.
+
+        try:
+
+            _fechar_janela(janela)
+
+        except Exception:
+
+            log.exception(
+                "Também ocorreu uma falha ao clicar em Fechar."
+            )
+
+        return False
